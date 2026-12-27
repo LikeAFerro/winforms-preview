@@ -17,6 +17,7 @@ import glob
 import io
 import os
 import re
+import subprocess
 import sys
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -1318,11 +1319,23 @@ def save_png(page, out):
 
 
 def pick_folder():
+    """GNOME dialog on Linux, else tkinter, else a prompt. Empty if cancelled."""
+    title = "WinForms project folder"
+    if sys.platform.startswith("linux") and (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        try:
+            done = subprocess.run(["zenity", "--file-selection", "--directory", f"--title={title}"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if done.returncode == 0:
+                return os.fsdecode(done.stdout).rstrip("\n")
+            if done.returncode == 1 and b"display" not in done.stderr.lower():  # cancelled
+                return ""
+        except OSError:
+            pass  # zenity is not installed
     try:
         import tkinter
         from tkinter import filedialog
         tkinter.Tk().withdraw()
-        return filedialog.askdirectory(title="WinForms project folder")
+        return filedialog.askdirectory(title=title) or ""  # may be () when cancelled
     except Exception:
         return input("Project folder: ").strip().strip('"')
 

@@ -42,7 +42,7 @@ python winforms_preview.py                         # opens a folder picker
 - `bin`, `obj`, `packages`, `.git` and `.vs` folders are skipped.
 - With `-o`, forms with the same name get a number: `0_Form1.png`, `0_Form1_2.png`. The terminal output shows which source file each one came from.
 - The exit code is 1 if any form failed.
-- The folder picker needs tkinter. Without it, the script asks for the path in the terminal.
+- On Linux, the folder picker is the GNOME dialog if `zenity` is installed. Otherwise, and on other systems, it uses tkinter. If neither works, the script asks for the path in the terminal.
 
 ## Installing on Linux
 
@@ -62,7 +62,6 @@ If `~/.local/bin` is in your `PATH`, you can then run `winforms-preview MyProjec
 - The contents of `ToolStripContainer` and the rows of `ListView` are not drawn.
 - Unusually large forms, images and tables are reduced or left out to keep memory use in check.
 - `Localizable` forms are not supported, because their properties are stored in the `.resx` file. The script prints a warning for them.
-- Not yet tested on Windows.
 
 ## License
 
