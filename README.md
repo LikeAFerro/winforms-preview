@@ -18,7 +18,7 @@ One `0_<FormName>.png` per form, saved next to its `Designer.cs` file. The `0_` 
 - a list of non-visual components, such as timers
 - a table of controls with their type, text, properties set in the designer, and event handlers
 
-`<FormName>` is the name of the file: `MainForm.Designer.cs` becomes `0_MainForm.png`. An existing file with that name is overwritten.
+`<FormName>` is the name of the file: `MainForm.Designer.cs` becomes `0_MainForm.png`. An existing file with that name is replaced.
 
 ## Requirements
 
@@ -55,7 +55,9 @@ If `~/.local/bin` is in your `PATH`, you can then run `winforms-preview MyProjec
 
 - Rendering is approximate. Fonts that are not installed are replaced, and unsupported controls are drawn as labeled boxes.
 - System colors are those of the default Windows theme.
-- Controls created at runtime are missing: only `InitializeComponent()` is read.
+- Controls created at runtime are missing: only `InitializeComponent()` is read. Blocks such as `if` or `for` inside it are skipped with a warning.
+- The contents of `ToolStripContainer` and the rows of `ListView` are not drawn.
+- Unusually large forms, images and tables are reduced or left out to keep memory use in check.
 - `Localizable` forms are not supported, because their properties are stored in the `.resx` file. The script prints a warning for them.
 - Table headings and the other labels in the image are in Italian.
 - Not yet tested on Windows.

@@ -29,16 +29,27 @@ except ImportError:
 
 SCALE = 2  # pixels per designer pixel, so text stays sharp in the PDF
 
+# Projects are untrusted input: these limits are far above any real form.
+MAX_SOURCE = 5_000_000       # bytes in a .cs file
+MAX_RESX = 100_000_000       # bytes in a .resx file
+MAX_SIDE = 5000              # designer pixels, form or control
+MAX_AREA = 8_000_000         # designer pixels, form or control
+MAX_IMAGE = 32_000_000       # pixels in one embedded image
+MAX_IMAGES = 64_000_000      # pixels in all the embedded images of a form
+MAX_PREVIEWS = 120_000_000   # pixels in all the previews of a form (one per tab page)
+MAX_TABLE = 40_000           # height of the table in pixels
+MAX_DEPTH = 20               # nested containers
+
 # ---------------------------------------------------------------- tokenizer
 TOKEN = re.compile(r'''
-    (?P<skip>\s+|//[^\n]*|/\*.*?\*/|^[ \t]*\#[^\n]*)
-  | (?P<vstr>(?:\$@|@\$|@)"(?:[^"]|"")*")
-  | (?P<str>\$?"(?:\\.|[^"\\\n])*")
+    (?P<skip>\s+|//[^\n]*|/\*.*?(?:\*/|\Z)|\#[^\n]*)
+  | (?P<vstr>(?:\$@|@\$|@)"(?P<vbody>(?:[^"]|"")*)"?)
+  | (?P<str>\$?"(?P<body>(?:\\.|[^"\\\n])*)"?)
   | (?P<char>'(?:\\.[0-9a-fA-F]*|[^'\\])')
   | (?P<num>0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[fFdDmMuUlL]*)
   | (?P<id>@?[^\W\d]\w*)
   | (?P<op>\+=|-=|::|=>|.)
-''', re.X | re.S | re.M)
+''', re.X | re.S)
 
 ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "'": "'", "\\": "\\"}
 
@@ -59,9 +70,11 @@ def tokenize(text):
         if kind == "skip":
             continue
         if kind == "vstr":
-            kind, val = "str", val[val.index('"') + 1:-1].replace('""', '"')
-        elif kind in ("str", "char"):
-            kind, val = "str", unescape(val[val.index(val[-1]) + 1:-1])
+            kind, val = "str", m["vbody"].replace('""', '"')
+        elif kind == "str":
+            val = unescape(m["body"])
+        elif kind == "char":
+            kind, val = "str", unescape(val[1:-1])
         elif kind == "id":
             val = val.lstrip("@")
         out.append((kind, val))
@@ -88,8 +101,9 @@ class Flags(list):
 
 
 class Parser:
-    def __init__(self, toks):
+    def __init__(self, toks, strings=None):
         self.t, self.i = toks, 0
+        self.strings, self.missing = strings or {}, []  # .resx strings, names not found there
 
     def peek(self, k=0):
         j = self.i + k
@@ -113,6 +127,8 @@ class Parser:
         while self.isop("|") or self.isop("+") or self.isop("-"):
             op = self.take()[1]
             w = self.unary()
+            if isinstance(v, (str, Flags)) and len(v) > (100_000 if isinstance(v, str) else 100):
+                raise ValueError("expression too long")
             if op == "|":
                 v = Flags((v if isinstance(v, Flags) else [v]) + [w])
             elif isinstance(v, str) or isinstance(w, str):
@@ -209,11 +225,18 @@ class Parser:
             if (self.isop(".") or self.isop("::")) and self.peek(1)[0] == "id":
                 self.take()
                 member = self.take()[1]
+                if isinstance(v, Name) and len(v) > 50:
+                    raise ValueError("name too long")
                 v = Name(v + (member,)) if isinstance(v, Name) else v
             elif self.isop("("):
                 self.take()
                 args = self.args(")")
                 v = Call(v if isinstance(v, Name) else Name(), args)
+                if v.path and v.path[-1] == "GetString" and args and isinstance(args[0], str):
+                    if args[0] in self.strings:
+                        v = self.strings[args[0]]
+                    else:
+                        self.missing.append(args[0])
             elif self.isop("["):
                 self.take()
                 self.args("]")
@@ -228,6 +251,7 @@ class Node:
         self.props, self.events = {}, []
         self.children, self.items = [], []
         self.parent = None
+        self.problem = None  # why it could not be drawn as written
 
     def add(self, child, bucket="children"):
         if child is not self and child.parent is None:
@@ -235,7 +259,19 @@ class Node:
             getattr(self, bucket).append(child)
 
 
+def readable(path, limit):
+    """False for missing files, pipes and devices; an error for oversized files."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    if path.stat().st_size > limit:
+        raise ValueError(f"{path.name} is too large")
+    return True
+
+
 def read_text(path):
+    if not readable(path, MAX_SOURCE):
+        raise ValueError("not a regular file")
     data = Path(path).read_bytes()
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return data.decode("utf-16")
@@ -254,7 +290,7 @@ def body_statements(toks):
     else:
         return None
     depth, stmts, cur = 0, [], []
-    for tok in toks[i + 4:]:
+    for j, tok in enumerate(toks[i + 4:], i + 5):  # toks[j] is the token after tok
         if tok[0] == "op":
             if tok[1] in "([{":
                 depth += 1
@@ -262,6 +298,10 @@ def body_statements(toks):
                 if depth == 0:
                     break
                 depth -= 1
+                if tok[1] == "}" and depth == 0 and j < len(toks) and (toks[j][0] == "id" or toks[j][1] in "({"):
+                    stmts.append(cur + [tok])  # end of a block such as if (...) { ... }
+                    cur = []
+                    continue
             elif tok[1] == ";" and depth == 0:
                 stmts.append(cur)
                 cur = []
@@ -270,20 +310,67 @@ def body_statements(toks):
     return stmts
 
 
+MODIFIERS = {"private", "public", "protected", "internal", "static", "readonly", "volatile", "const", "new"}
+BLOCKS = {"if", "else", "for", "foreach", "while", "do", "switch", "using", "try", "catch", "finally", "lock"}
+PLAIN_TYPES = {"bool", "byte", "char", "decimal", "double", "float", "int", "long", "object", "short", "string",
+               "uint", "ulong", "ushort", "sbyte", "var"}
+
+
+def declared(toks, j):
+    """(type, names) of a declaration such as 'Button a, b = null;' starting at toks[j]."""
+    def at(k):
+        return toks[k] if k < len(toks) else ("eof", "")
+
+    while at(j)[0] == "id" and at(j + 1) in (("op", "."), ("op", "::")):
+        j += 2
+    type_, j, names = at(j), j + 1, []
+    if at(j) == ("op", "?"):
+        j += 1
+    while type_[0] == "id" and at(j)[0] == "id":
+        names.append(at(j)[1])
+        j += 1
+        if at(j) == ("op", "="):  # skip the initial value
+            depth = 0
+            while at(j)[0] != "eof" and (depth or at(j) not in (("op", ","), ("op", ";"))):
+                if at(j)[0] == "op":
+                    depth += (at(j)[1] in "([{") - (at(j)[1] in ")]}")
+                j += 1
+        if at(j) == ("op", ";"):
+            return type_[1], names
+        if at(j) != ("op", ","):
+            break
+        j += 1
+    return "", []
+
+
 def field_types(toks):
     """name -> type for the control fields declared in the class."""
-    fields = {}
+    fields, depth, classes, pending, prev = {}, 0, [], False, ("op", "")
     for i, tok in enumerate(toks):
-        if tok[1] not in ("private", "public", "protected", "internal"):
-            continue
-        j, words = i + 1, []
-        while j < len(toks) and (toks[j][0] == "id" or toks[j][1] in (".", "::")):
-            if toks[j][0] == "id":
-                words.append(toks[j][1])
-            j += 1
-        if j < len(toks) and toks[j] == ("op", ";") and len(words) >= 2:
-            fields[words[-1]] = words[-2]
+        if tok == ("id", "class"):
+            pending = True
+        elif tok == ("op", "{"):
+            depth += 1
+            if pending:
+                classes.append(depth)
+                pending = False
+        elif tok == ("op", "}"):
+            if classes and classes[-1] == depth:
+                classes.pop()
+            depth -= 1
+        elif tok[0] == "id" and tok[1] not in MODIFIERS:
+            member = classes and classes[-1] == depth and prev[0] == "op" and prev[1] in (";", "{", "}", "]")
+            if member or (prev[0] == "id" and prev[1] in MODIFIERS):
+                type_, names = declared(toks, i)
+                if type_ not in PLAIN_TYPES:
+                    fields.update((n, type_) for n in names)
+        prev = tok
     return fields
+
+
+def tree_lines(node):
+    """Text of a TreeNode and of the nodes below it, indented."""
+    return ([text_of(node)] + ["    " + i for i in node.items if isinstance(i, str)])[:500]
 
 
 def parse_designer(path):
@@ -294,12 +381,15 @@ def parse_designer(path):
     cls = next((toks[i + 1][1] for i, t in enumerate(toks[:-1]) if t == ("id", "class")), None)
     form = Node(cls or Path(path).name.split(".")[0], "Form")
     nodes = {n: Node(n, t) for n, t in field_types(toks).items() if n != "components"}
-    warnings = []
+    local = {}  # variables declared inside the method: tree nodes, cell styles, ...
+    images, strings, warnings = load_resources(path)
 
     def lookup(path_):
         """Split a dotted name into (target node, remaining property path)."""
         if path_ and path_[0] in nodes:
             node, rest = nodes[path_[0]], path_[1:]
+        elif path_ and path_[0] in local:
+            node, rest = local[path_[0]], path_[1:]
         else:
             node, rest = form, path_
         if rest and rest[0] in ("Panel1", "Panel2") and node.type == "SplitContainer":
@@ -313,14 +403,43 @@ def parse_designer(path):
     def ref(v):
         return nodes.get(v[0]) if isinstance(v, Name) and len(v) == 1 else None
 
+    def add_tree_nodes(node, values):
+        for v in values:
+            if isinstance(v, Name) and len(v) == 1 and v[0] in local:
+                node.items += tree_lines(local[v[0]])
+            elif isinstance(v, New) and v.type == "TreeNode":
+                node.items += tree_lines(tree_node("", v))
+            elif isinstance(v, str):
+                node.items.append(v)
+        del node.items[1000:]
+
+    def tree_node(name, value):
+        node = Node(name, "TreeNode")
+        if value.args and isinstance(value.args[0], str):
+            node.props["Text"] = value.args[0]
+        for arg in value.args[1:]:
+            if isinstance(arg, New):
+                add_tree_nodes(node, arg.items)
+        return node
+
     for toks_ in stmts:
-        p = Parser(toks_)
+        p = Parser(toks_, strings)
         try:
-            # skip local declarations such as "ComponentResourceManager resources = ..."
+            if toks_ and toks_[0][0] == "id" and toks_[0][1] in BLOCKS:
+                raise ValueError("only plain statements are read")
+            # local declarations such as "TreeNode treeNode1 = new TreeNode(...)"
             k = 0
             while p.peek(k)[0] == "id" and p.peek(k + 1)[1] in (".", "::"):
                 k += 2
             if p.peek(k)[0] == "id" and p.peek(k + 1)[0] == "id" and p.peek()[1] != "new":
+                name = p.peek(k + 1)[1]
+                local[name] = Node(name, p.peek(k)[1])
+                p.i += k + 2
+                if p.isop("=") and ("id", "TreeNode") in toks_:
+                    p.take()
+                    value = p.expr()
+                    if isinstance(value, New) and value.type == "TreeNode":
+                        local[name] = tree_node(name, value)
                 continue
             lhs = p.expr()
             if p.isop("="):
@@ -337,7 +456,10 @@ def parse_designer(path):
                     node.props[".".join(rest)] = value
             elif p.isop("+="):
                 p.take()
-                value = p.expr()
+                if ("op", "=>") in toks_ or p.peek() == ("id", "delegate"):
+                    value = None
+                else:
+                    value = p.expr()
                 if isinstance(value, New) and value.args:
                     value = value.args[0]
                 node, rest = lookup(lhs)
@@ -359,6 +481,9 @@ def parse_designer(path):
                     values = values[0].items
                 elif method == "Add":
                     values = values[:1]
+                if collection == "Nodes":
+                    add_tree_nodes(node, values)
+                    continue
                 for v in values:
                     child = ref(v)
                     if collection == "Controls" and child:
@@ -369,26 +494,42 @@ def parse_designer(path):
                         node.items.append(v)
         except (ValueError, IndexError, RecursionError):
             warnings.append("skipped a statement: " + " ".join(v for _, v in toks_[:8]))
-    return form, nodes, warnings
+        warnings += [f"text not found in the .resx: {name}" for name in p.missing]
+    return form, nodes, images, warnings
 
 
 # ---------------------------------------------------------------- resources
-def load_images(designer):
-    """Images embedded in the form's .resx, keyed like 'pictureBox1.Image'."""
+# No EPS (Pillow would run Ghostscript on it) and no other exotic formats.
+IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "BMP", "ICO", "TIFF")
+
+
+def load_resources(designer):
+    """Images and strings in the form's .resx, keyed like 'pictureBox1.Image'."""
     resx = Path(str(designer)[:-len(".Designer.cs")] + ".resx")
-    images = {}
-    if resx.exists():
-        try:
-            for data in ET.parse(resx).getroot().iter("data"):
-                if "bytearray" in data.get("mimetype", ""):
-                    raw = base64.b64decode(data.findtext("value", ""))
-                    try:
-                        images[data.get("name")] = Image.open(io.BytesIO(raw)).convert("RGBA")
-                    except Exception:
-                        pass  # icon streams and other non-image blobs
-        except (ET.ParseError, ValueError):
-            pass
-    return images
+    images, strings, warnings, pixels = {}, {}, [], 0
+    try:
+        if not readable(resx, MAX_RESX):
+            return images, strings, warnings
+        for data in ET.parse(resx).getroot().iter("data"):
+            name = data.get("name")
+            if "bytearray" not in data.get("mimetype", ""):
+                if not data.get("mimetype") and not data.get("type"):
+                    strings[name] = data.findtext("value", "")
+                continue
+            try:
+                raw = base64.b64decode(data.findtext("value", ""))
+                image = Image.open(io.BytesIO(raw), formats=IMAGE_FORMATS)
+                size = image.width * image.height
+                if size > MAX_IMAGE or pixels + size > MAX_IMAGES:
+                    warnings.append(f"image too large, not drawn: {name}")
+                    continue
+                images[name] = image.convert("RGBA")
+                pixels += size
+            except Exception:
+                pass  # icon streams and other non-image blobs
+    except (ET.ParseError, ValueError, LookupError, OSError) as exc:
+        warnings.append(f".resx not read: {exc}")
+    return images, strings, warnings
 
 
 # ---------------------------------------------------------------- value helpers
@@ -414,7 +555,7 @@ def color(v, default):
             if len(nums) == 1:
                 n = nums[0] & 0xFFFFFF
                 return (n >> 16, n >> 8 & 255, n & 255)
-            return tuple(nums[-3:])
+            return tuple(min(max(n, 0), 255) for n in nums[-3:]) if len(nums) >= 3 else default
         if isinstance(v, Call) and v.path[-1] == "FromName":
             v = Name((v.args[0],))
         if isinstance(v, Name):
@@ -424,9 +565,22 @@ def color(v, default):
             if "SystemColors" in v:
                 return ImageColor.getrgb(SYSTEM_COLORS[name])
             return ImageColor.getrgb(name)
-    except (KeyError, ValueError, IndexError, TypeError):
+    except (KeyError, ValueError, IndexError, TypeError, OverflowError):
         pass
     return default
+
+
+def number(v, default=0):
+    """An int in the range WinForms accepts for coordinates, or the default."""
+    if isinstance(v, (int, float)) and v == v:
+        return int(min(max(v, -32768), 32767))
+    return default
+
+
+def limit(w, h):
+    """Cap a size, so that a bogus one cannot use up the memory."""
+    w, h = min(w, MAX_SIDE), min(h, MAX_SIDE)
+    return (w, MAX_AREA // w) if w > 0 and w * h > MAX_AREA else (w, h)
 
 
 def pair(v, default):
@@ -434,7 +588,7 @@ def pair(v, default):
     if isinstance(v, New):
         n = [a for a in v.args if isinstance(a, (int, float))]
         if len(n) == 2:
-            return int(n[0]), int(n[1])
+            return number(n[0]), number(n[1])
     return default
 
 
@@ -495,7 +649,7 @@ def font_paths():
 
 def load_font(family, points, bold=False, italic=False):
     global basic_font_only
-    px = max(6, round(points * 96 / 72 * SCALE))
+    px = max(6, round(min(points, 400) * 96 / 72 * SCALE))
     key = (family.lower(), px, bold, italic)
     if key not in _font_cache:
         idx = bold + 2 * italic
@@ -539,6 +693,7 @@ class Canvas:
     def __init__(self, w, h, bg):
         self.img = Image.new("RGB", (max(1, w) * SCALE, max(1, h) * SCALE), bg)
         self.d = ImageDraw.Draw(self.img)
+        self.depth = 0  # containers being drawn
 
     def rect(self, x, y, w, h, fill=None, outline=None, width=1, radius=0):
         if w <= 0 or h <= 0:
@@ -556,7 +711,7 @@ class Canvas:
         self.d.ellipse([x * SCALE, y * SCALE, (x + w) * SCALE, (y + h) * SCALE], fill, outline, SCALE)
 
     def measure(self, s, font):
-        lines = clean(s).split("\n")
+        lines = [t[:1000] for t in clean(s).split("\n")[:500]]
         return (int(max(self.d.textlength(t, font) for t in lines) / SCALE) + 1,
                 int(len(lines) * sum(font.getmetrics()) / SCALE) + 1)
 
@@ -568,11 +723,14 @@ class Canvas:
         d = ImageDraw.Draw(layer)
         line_h = sum(font.getmetrics())
         lines = []
-        for para in clean(s).replace("\r", "").split("\n"):
+        for para in clean(s[:20_000]).replace("\r", "").split("\n"):
+            if h * SCALE < 2 * line_h:  # no room to wrap
+                lines.append(para[:1000])
+                continue
             cur = ""
             for word in para.split(" "):
                 trial = (cur + " " + word) if cur else word
-                if cur and d.textlength(trial, font) > w * SCALE and h * SCALE >= 2 * line_h:
+                if cur and d.textlength(trial, font) > w * SCALE:
                     lines.append(cur)
                     cur = word
                 else:
@@ -590,7 +748,7 @@ class Canvas:
     def picture(self, x, y, w, h, image, mode):
         if w <= 0 or h <= 0:
             return
-        bw, bh, iw, ih = w * SCALE, h * SCALE, image.width * SCALE, image.height * SCALE
+        bw, bh = w * SCALE, h * SCALE
         if mode in ("StretchImage", "Stretch"):
             image = image.resize((bw, bh))
             pos = (0, 0)
@@ -599,8 +757,12 @@ class Canvas:
             image = image.resize((max(1, int(image.width * r)), max(1, int(image.height * r))))
             pos = ((bw - image.width) // 2, (bh - image.height) // 2)
         else:
-            image = image.resize((iw, ih))
-            pos = ((bw - iw) // 2, (bh - ih) // 2) if mode in ("CenterImage", "Center") else (0, 0)
+            center = mode in ("CenterImage", "Center")
+            # crop to the visible part before enlarging
+            vw, vh = min(image.width, w), min(image.height, h)
+            left, top = ((image.width - vw) // 2, (image.height - vh) // 2) if center else (0, 0)
+            image = image.crop((left, top, left + vw, top + vh)).resize((vw * SCALE, vh * SCALE))
+            pos = ((bw - vw * SCALE) // 2, (bh - vh * SCALE) // 2) if center else (0, 0)
         layer = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
         layer.paste(image, pos)
         self.img.paste(layer, (x * SCALE, y * SCALE), layer)
@@ -638,12 +800,13 @@ def size_of(c, node, font):
     return DEFAULT_SIZE.get(node.type, (100, 23))
 
 
-def draw_control(c, node, x, y, w, h, inherited, bg, images, tabs):
+def draw_control(c, node, x, y, w, h, inherited, bg, ink, images, tabs):
+    """inherited, bg and ink are the parent's font, background and text color."""
     spec = font_spec(node, inherited)
     font = load_font(*spec)
     p, t = node.props, node.type
     own_bg = color(p.get("BackColor"), (255, 255, 255) if t in WHITE_BG else bg)
-    fg = color(p.get("ForeColor"), (0, 0, 0))
+    own_fg = fg = color(p.get("ForeColor"), (0, 0, 0) if t in WHITE_BG else ink)
     if p.get("Enabled") is False:
         fg = (130, 130, 130)
     text = text_of(node)
@@ -683,13 +846,13 @@ def draw_control(c, node, x, y, w, h, inherited, bg, images, tabs):
     elif t in ("TextBox", "RichTextBox", "MaskedTextBox"):
         c.rect(x, y, w, h, fill=own_bg, outline=border)
         multi = p.get("Multiline") is True or t == "RichTextBox"
-        shown, ink = text, fg
+        shown, shade = text, fg
         if not shown and isinstance(p.get("PlaceholderText"), str):
-            shown, ink = p["PlaceholderText"], (130, 130, 130)
+            shown, shade = p["PlaceholderText"], (130, 130, 130)
         if p.get("PasswordChar") or p.get("UseSystemPasswordChar") is True:
             shown = "*" * len(shown)
         h_align = member(p.get("TextAlign"), "Left")
-        c.text(x + 3, y + 2, w - 6, h - 4, shown, font, ink, ("Top" if multi else "Middle") + h_align)
+        c.text(x + 3, y + 2, w - 6, h - 4, shown, font, shade, ("Top" if multi else "Middle") + h_align)
     elif t in ("CheckBox", "RadioButton"):
         if custom_bg:
             c.rect(x, y, w, h, fill=own_bg)
@@ -724,8 +887,7 @@ def draw_control(c, node, x, y, w, h, inherited, bg, images, tabs):
         if columns:
             cx = x + 1
             for col in columns:
-                cw = col.props.get("Width", 60)
-                cw = min(int(cw), x + w - 1 - cx)
+                cw = min(number(col.props.get("Width"), 60), x + w - 1 - cx)
                 c.rect(cx, y + 1, cw, row + 4, fill=(240, 240, 240), outline=(200, 200, 200))
                 c.text(cx + 3, y + 1, cw - 6, row + 4, text_of(col), font, fg)
                 cx += max(cw, 0)
@@ -736,6 +898,8 @@ def draw_control(c, node, x, y, w, h, inherited, bg, images, tabs):
             if t == "CheckedListBox":
                 c.rect(x + 3, y + 4 + n * row, 11, 11, outline=(60, 60, 60))
                 off = 15
+            elif t == "TreeView":
+                off = 4 * (len(item) - len(item.lstrip()))
             c.text(x + 3 + off, y + 2 + n * row, w - 6 - off, row, item, font, fg)
         if not node.items:
             c.text(x + 3, y + 2, w - 6, row, f"({node.name})", font, (150, 150, 150))
@@ -745,8 +909,7 @@ def draw_control(c, node, x, y, w, h, inherited, bg, images, tabs):
         c.rect(x + 1, y + 1, w - 2, 22, fill=(245, 245, 245), outline=(200, 200, 200))
         cx = x + 1 + (0 if p.get("RowHeadersVisible") is False else 41)
         for col in (i for i in node.items if isinstance(i, Node)):
-            cw = col.props.get("Width", 100)
-            cw = min(int(cw), x + w - 1 - cx)
+            cw = min(number(col.props.get("Width"), 100), x + w - 1 - cx)
             if cw <= 0:
                 break
             c.rect(cx, y + 1, cw, 22, outline=(200, 200, 200))
@@ -810,7 +973,7 @@ def draw_control(c, node, x, y, w, h, inherited, bg, images, tabs):
                 c.text(cx + 5, y, iw - 8, h, label, ifont, color(item.props.get("ForeColor"), fg))
             cx += iw
     elif t == "TabControl":
-        pages = [n for n in node.children if n.type == "TabPage"]
+        pages = tab_pages(node)
         c.rect(x, y, w, h, fill=(255, 255, 255), outline=(200, 200, 200))
         cx = x + 2
         selected = tabs.get(node.name, 0)
@@ -823,48 +986,56 @@ def draw_control(c, node, x, y, w, h, inherited, bg, images, tabs):
             cx += tw
         if pages:
             page = pages[min(selected, len(pages) - 1)]
-            pbg = color(page.props.get("BackColor"), (255, 255, 255))
-            paint_children(c, page, x + 4, y + 23, w - 8, h - 27, spec, pbg, images, tabs)
+            draw_control(c, page, x + 4, y + 23, w - 8, h - 27, spec, (255, 255, 255), own_fg, images, tabs)
         return
     elif t == "SplitContainer":
         backdrop(own_bg)
         horizontal = member(p.get("Orientation")) == "Horizontal"
-        dist = p.get("SplitterDistance", (h if horizontal else w) // 2)
-        sw = p.get("SplitterWidth", 4)
+        dist = number(p.get("SplitterDistance"), (h if horizontal else w) // 2)
+        sw = number(p.get("SplitterWidth"), 4)
         for panel in node.children:
             first = panel.name == "Panel1"
             if horizontal:
                 box = (x, y, w, dist) if first else (x, y + dist + sw, w, h - dist - sw)
             else:
                 box = (x, y, dist, h) if first else (x + dist + sw, y, w - dist - sw, h)
-            pbg = color(panel.props.get("BackColor"), own_bg)
-            c.rect(*box, fill=pbg, outline=(200, 200, 200))
-            paint_children(c, panel, *box, spec, pbg, images, tabs)
+            draw_control(c, panel, *box, spec, own_bg, own_fg, images, tabs)
         return
+    elif t == "SplitterPanel":
+        backdrop(own_bg)
+        c.rect(x, y, w, h, outline=(200, 200, 200))
     elif t in ("Panel", "FlowLayoutPanel", "TableLayoutPanel", "TabPage"):
         backdrop(own_bg)
         if member(p.get("BorderStyle")) not in ("", "None"):
             c.rect(x, y, w, h, outline=border)
-        elif not custom_bg and not background:
+        elif not custom_bg and not background and t != "TabPage":
             c.rect(x, y, w, h, outline=(205, 205, 205))  # faint guide, as in the designer
     else:  # custom or unsupported control
         c.rect(x, y, w, h, fill=own_bg, outline=(120, 120, 200))
         c.text(x, y, w, h, f"{node.name} ({t})", font, (80, 80, 160), "MiddleCenter")
 
-    paint_children(c, node, x, y, w, h, spec, own_bg, images, tabs)
+    paint_children(c, node, x, y, w, h, spec, own_bg, own_fg, images, tabs)
 
 
-def paint_children(c, parent, x, y, w, h, spec, bg, images, tabs):
+def paint_children(c, parent, x, y, w, h, spec, bg, ink, images, tabs):
     """Children are clipped to their parent. The first one added is on top."""
     visual = [n for n in parent.children if is_visual(n)]
     if not visual or w <= 0 or h <= 0:
         return
+    if c.depth >= MAX_DEPTH:
+        parent.problem = "too many nested containers"
+        return
     box = (x * SCALE, y * SCALE, (x + w) * SCALE, (y + h) * SCALE)
     before = c.img.copy()
+    c.depth += 1
     for node in reversed(visual):
-        cx, cy = pair(node.props.get("Location"), (0, 0))
-        cw, ch = size_of(c, node, load_font(*font_spec(node, spec)))
-        draw_control(c, node, x + cx, y + cy, cw, ch, spec, bg, images, tabs)
+        try:
+            cx, cy = pair(node.props.get("Location"), (0, 0))
+            cw, ch = limit(*size_of(c, node, load_font(*font_spec(node, spec))))
+            draw_control(c, node, x + cx, y + cy, cw, ch, spec, bg, ink, images, tabs)
+        except Exception as exc:  # one odd control must not lose the whole form
+            node.problem = f"{type(exc).__name__}: {exc}"
+    c.depth -= 1
     inside = c.img.crop(box)
     c.img.paste(before)
     c.img.paste(inside, box[:2])
@@ -877,12 +1048,15 @@ def render_form(form, images, tabs):
         base = ("Microsoft Sans Serif", 8.25, False, False)
     spec = font_spec(form, base)
     w, h = pair(form.props.get("ClientSize"), pair(form.props.get("Size"), (800, 450)))
+    if limit(w, h) != (w, h):
+        form.problem = f"size {w}x{h} reduced"
+        w, h = limit(w, h)
     bg = color(form.props.get("BackColor"), (240, 240, 240))
     body = Canvas(w, h, bg)
     if f"$this.BackgroundImage" in images:
         body.picture(0, 0, w, h, images["$this.BackgroundImage"],
                      member(form.props.get("BackgroundImageLayout"), "Tile"))
-    paint_children(body, form, 0, 0, w, h, spec, bg, images, tabs)
+    paint_children(body, form, 0, 0, w, h, spec, bg, color(form.props.get("ForeColor"), (0, 0, 0)), images, tabs)
     if form.type == "UserControl" or member(form.props.get("FormBorderStyle")) == "None":
         frame = Canvas(w + 2, h + 2, (120, 120, 120))
         frame.img.paste(body.img, (SCALE, SCALE))
@@ -945,7 +1119,7 @@ def table_rows(form, nodes):
         props = [f"{k}={describe(v)}" for k, v in node.props.items() if k not in QUIET]
         strings = [i for i in node.items if isinstance(i, str)]
         if strings:
-            props.append("Items=[" + ", ".join(strings) + "]")
+            props.append("Items=[" + ", ".join(i.strip() if node.type == "TreeView" else i for i in strings) + "]")
         if "HeaderText" in node.props:
             props = [p for p in props if not p.startswith("Width=")]
         text = node.props.get("Text")
@@ -988,14 +1162,18 @@ def draw_table(rows, width):
             out.append(cur)
         return out
 
-    laid = []
+    laid, total = [], 0
     for n, (depth, cells) in enumerate([(0, heads)] + rows):
         f = bold if n == 0 else font
         wrapped = []
         for i, cell in enumerate(cells):
-            indent = depth * 8 * SCALE if i == 0 else 0
-            wrapped.append((indent, wrap(cell, widths[i] * SCALE - indent - 8 * SCALE, f)))
+            indent = min(depth, 10) * 8 * SCALE if i == 0 else 0
+            wrapped.append((indent, wrap(cell[:5000], widths[i] * SCALE - indent - 8 * SCALE, f)[:200]))
         laid.append((f, wrapped, max(len(w) for _, w in wrapped) * line_h + 4 * SCALE))
+        total += laid[-1][2]
+        if total > MAX_TABLE and n < len(rows):
+            laid.append((font, [(0, ["..."])] * len(heads), line_h + 4 * SCALE))
+            break
     img = Image.new("RGB", (sum(widths) * SCALE + 1, sum(h for *_, h in laid) + 1), "white")
     d = ImageDraw.Draw(img)
     y = 0
@@ -1011,14 +1189,34 @@ def draw_table(rows, width):
     return img
 
 
+def tab_pages(node):
+    return [n for n in node.children if n.type == "TabPage"]
+
+
+def open_tabs(node, form):
+    """Tabs to select so that node is visible, or None if it is not on the form."""
+    tabs, seen = {}, set()
+    while node.parent is not None and node.name not in seen:
+        seen.add(node.name)
+        if node.type == "TabPage" and node.parent.type == "TabControl":
+            tabs[node.parent.name] = tab_pages(node.parent).index(node)
+        node = node.parent
+    return tabs if node is form else None
+
+
 def compose(form, nodes, images, title):
     parts = [("", render_form(form, images, {}).img)]
+    room = MAX_PREVIEWS // (parts[0][1].width * parts[0][1].height)
     for node in nodes.values():  # one extra preview for every hidden tab page
-        if node.type == "TabControl":
-            pages = [n for n in node.children if n.type == "TabPage"]
-            for i, page in enumerate(pages[1:], 1):
-                label = f'{node.name}: scheda "{text_of(page) or page.name}"'
-                parts.append((label, render_form(form, images, {node.name: i}).img))
+        outer = open_tabs(node, form) if node.type == "TabControl" else None
+        if outer is None:
+            continue
+        for i, page in enumerate(tab_pages(node)[1:], 1):
+            if len(parts) > room:
+                form.problem = "too many tab pages, some have no preview"
+                break
+            label = f'{node.name}: scheda "{text_of(page) or page.name}"'
+            parts.append((label, render_form(form, images, {**outer, node.name: i}).img))
     tray = [n for n in nodes.values() if not is_visual(n) and not n.type.startswith("DataGridView")]
     width = max([900] + [img.width // SCALE for _, img in parts])
     table = draw_table(table_rows(form, nodes), width)
@@ -1049,7 +1247,7 @@ def find_designers(root):
     for folder, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d.lower() not in ("bin", "obj", ".git", ".vs", "packages"))
         for name in sorted(files):
-            if name.lower().endswith(".designer.cs"):
+            if name.lower().endswith(".designer.cs") and Path(folder, name).is_file():  # not a pipe
                 yield Path(folder, name)
 
 
@@ -1057,13 +1255,26 @@ def process(designer):
     parsed = parse_designer(designer)
     if parsed is None:  # Resources.Designer.cs, Settings.Designer.cs, ...
         return None
-    form, nodes, warnings = parsed
+    form, nodes, images, warnings = parsed
     name = designer.name[:-len(".Designer.cs")]
     code = Path(str(designer)[:-len(".Designer.cs")] + ".cs")
-    if code.exists() and re.search(r"class\s+\w+\s*:\s*[\w.]*UserControl\b", read_text(code)):
+    if readable(code, MAX_SOURCE) and re.search(r"class\s+\w+\s*:\s*[\w.]*UserControl\b", read_text(code)):
         form.type = "UserControl"
-    page = compose(form, nodes, load_images(designer), f"{name}  -  anteprima approssimata")
-    return name, page, warnings
+    page = compose(form, nodes, images, f"{name}  -  anteprima approssimata")
+    for node in [form, *nodes.values()]:
+        for n in [node] + [c for c in node.children if c.type == "SplitterPanel"]:
+            if n.problem:
+                warnings.append(f"{n.name}: {n.problem}")
+    return name, page, list(dict.fromkeys(warnings))
+
+
+def save_png(page, out):
+    """Write a new file, so a link planted in the project is replaced, not followed."""
+    data = io.BytesIO()
+    page.save(data, "PNG")
+    out.unlink(missing_ok=True)
+    with open(out, "xb") as f:
+        f.write(data.getbuffer())
 
 
 def pick_folder():
@@ -1107,11 +1318,11 @@ def main():
             while out in used:  # two projects with a Form1, written to one folder
                 out, n = out_dir / f"0_{name}_{n}.png", n + 1
             used.add(out)
-            page.save(out)
+            save_png(page, out)
             done += 1
             print(f"{designer}  ->  {out}")
             for w in warnings:
-                print(f"    warning: {w}")
+                print("    warning: " + "".join(ch if ch.isprintable() else "?" for ch in w))
         except Exception as exc:  # one broken form must not stop the others
             failed += 1
             print(f"ERROR {designer}: {type(exc).__name__}: {exc}")
