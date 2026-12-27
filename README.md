@@ -41,6 +41,7 @@ python winforms_preview.py                         # opens a folder picker
 
 - `bin`, `obj`, `packages`, `.git` and `.vs` folders are skipped.
 - With `-o`, forms with the same name get a number: `0_Form1.png`, `0_Form1_2.png`. The terminal output shows which source file each one came from.
+- The exit code is 1 if any form failed.
 - The folder picker needs tkinter. Without it, the script asks for the path in the terminal.
 
 ## Installing on Linux
@@ -54,6 +55,8 @@ If `~/.local/bin` is in your `PATH`, you can then run `winforms-preview MyProjec
 ## Limitations
 
 - Rendering is approximate. Fonts that are not installed are replaced, and unsupported controls are drawn as labeled boxes.
+- For forms designed at 125%, 150% or 200% display scaling, the text is enlarged only when the scaling can be recognized, which usually means the form uses the default font.
+- Transparency in colors is ignored, except for fully transparent ones.
 - System colors are those of the default Windows theme.
 - Controls created at runtime are missing: only `InitializeComponent()` is read. Blocks such as `if` or `for` inside it are skipped with a warning.
 - The contents of `ToolStripContainer` and the rows of `ListView` are not drawn.

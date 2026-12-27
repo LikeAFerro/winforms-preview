@@ -57,10 +57,13 @@ ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "'": "'", "\\":
 def unescape(s):
     def one(m):
         g = m.group(1)
-        if g[0] in "ux" and len(g) > 1:
-            return chr(int(g[1:], 16))
+        if g[0] in "uUx" and len(g) > 1:
+            n = int(g[1:], 16)
+            return chr(n) if n <= sys.maxunicode else "\ufffd"
         return ESCAPES.get(g, g)
-    return re.sub(r"\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{1,4}|.)", one, s)
+    s = re.sub(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{1,4}|.)", one, s)
+    # "\ud83d\ude00" is one character written as two halves
+    return s.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def tokenize(text):
@@ -254,9 +257,18 @@ class Node:
         self.problem = None  # why it could not be drawn as written
 
     def add(self, child, bucket="children"):
-        if child is not self and child.parent is None:
-            child.parent = self
-            getattr(self, bucket).append(child)
+        """Move child here: like in WinForms, the last container it is added to wins."""
+        node, steps = self, 0
+        while node is not None:
+            if node is child or steps > 500:  # a container cannot end up inside itself
+                return
+            node, steps = node.parent, steps + 1
+        if child.parent is not None:
+            for siblings in (child.parent.children, child.parent.items):
+                if child in siblings:
+                    siblings.remove(child)
+        child.parent = self
+        getattr(self, bucket).append(child)
 
 
 def readable(path, limit):
@@ -486,7 +498,7 @@ def parse_designer(path):
                     continue
                 for v in values:
                     child = ref(v)
-                    if collection == "Controls" and child:
+                    if collection in ("Controls", "TabPages") and child:
                         node.add(child)
                     elif child:
                         node.add(child, "items")
@@ -552,6 +564,10 @@ def color(v, default):
     try:
         if isinstance(v, Call) and v.path[-1] == "FromArgb":
             nums = [int(a) for a in v.args if isinstance(a, (int, float))]
+            if len(v.args) in (2, 4) and nums and nums[0] == 0:  # fully transparent
+                return default
+            if len(v.args) == 2 and len(nums) == 1:  # (alpha, color): alpha is ignored
+                return color(v.args[1], default)
             if len(nums) == 1:
                 n = nums[0] & 0xFFFFFF
                 return (n >> 16, n >> 8 & 255, n & 255)
@@ -690,10 +706,14 @@ def font_spec(node, default):
 class Canvas:
     """ImageDraw wrapper working in designer pixels."""
 
-    def __init__(self, w, h, bg):
+    def __init__(self, w, h, bg, zoom=1):
         self.img = Image.new("RGB", (max(1, w) * SCALE, max(1, h) * SCALE), bg)
         self.d = ImageDraw.Draw(self.img)
         self.depth = 0  # containers being drawn
+        self.zoom = zoom  # display scaling the form was designed at
+
+    def font(self, family, points, bold=False, italic=False):
+        return load_font(family, points * self.zoom, bold, italic)
 
     def rect(self, x, y, w, h, fill=None, outline=None, width=1, radius=0):
         if w <= 0 or h <= 0:
@@ -803,7 +823,7 @@ def size_of(c, node, font):
 def draw_control(c, node, x, y, w, h, inherited, bg, ink, images, tabs):
     """inherited, bg and ink are the parent's font, background and text color."""
     spec = font_spec(node, inherited)
-    font = load_font(*spec)
+    font = c.font(*spec)
     p, t = node.props, node.type
     own_bg = color(p.get("BackColor"), (255, 255, 255) if t in WHITE_BG else bg)
     own_fg = fg = color(p.get("ForeColor"), (0, 0, 0) if t in WHITE_BG else ink)
@@ -906,15 +926,16 @@ def draw_control(c, node, x, y, w, h, inherited, bg, ink, images, tabs):
     elif t == "DataGridView":
         backdrop(color(p.get("BackgroundColor"), (171, 171, 171)))
         c.rect(x, y, w, h, outline=border)
-        c.rect(x + 1, y + 1, w - 2, 22, fill=(245, 245, 245), outline=(200, 200, 200))
+        head = round(22 * c.zoom)
+        c.rect(x + 1, y + 1, w - 2, head, fill=(245, 245, 245), outline=(200, 200, 200))
         cx = x + 1 + (0 if p.get("RowHeadersVisible") is False else 41)
         for col in (i for i in node.items if isinstance(i, Node)):
             cw = min(number(col.props.get("Width"), 100), x + w - 1 - cx)
             if cw <= 0:
                 break
-            c.rect(cx, y + 1, cw, 22, outline=(200, 200, 200))
+            c.rect(cx, y + 1, cw, head, outline=(200, 200, 200))
             header = col.props.get("HeaderText", "")
-            c.text(cx + 3, y + 1, cw - 6, 22, str(header), font, (0, 0, 0))
+            c.text(cx + 3, y + 1, cw - 6, head, str(header), font, (0, 0, 0))
             cx += cw
     elif t == "PictureBox":
         backdrop(own_bg)
@@ -952,7 +973,7 @@ def draw_control(c, node, x, y, w, h, inherited, bg, ink, images, tabs):
         cx = x + 4
         for item in (i for i in node.items if isinstance(i, Node)):
             ispec = font_spec(item, spec)
-            ifont = load_font(*ispec)
+            ifont = c.font(*ispec)
             label = text_of(item).replace("&", "")
             if item.type == "ToolStripSeparator":
                 c.line(cx + 2, y + 4, cx + 2, y + h - 4, (180, 180, 180))
@@ -975,18 +996,18 @@ def draw_control(c, node, x, y, w, h, inherited, bg, ink, images, tabs):
     elif t == "TabControl":
         pages = tab_pages(node)
         c.rect(x, y, w, h, fill=(255, 255, 255), outline=(200, 200, 200))
-        cx = x + 2
+        cx, head = x + 2, round(20 * c.zoom)
         selected = tabs.get(node.name, 0)
         for n, page in enumerate(pages):
             label = text_of(page) or page.name
             tw = c.measure(label, font)[0] + 14
-            c.rect(cx, y + 2, tw, 20, fill=(255, 255, 255) if n == selected else (230, 230, 230),
+            c.rect(cx, y + 2, tw, head, fill=(255, 255, 255) if n == selected else (230, 230, 230),
                    outline=(190, 190, 190))
-            c.text(cx, y + 2, tw, 20, label, font, fg, "MiddleCenter")
+            c.text(cx, y + 2, tw, head, label, font, fg, "MiddleCenter")
             cx += tw
         if pages:
             page = pages[min(selected, len(pages) - 1)]
-            draw_control(c, page, x + 4, y + 23, w - 8, h - 27, spec, (255, 255, 255), own_fg, images, tabs)
+            draw_control(c, page, x + 4, y + head + 3, w - 8, h - head - 7, spec, (255, 255, 255), own_fg, images, tabs)
         return
     elif t == "SplitContainer":
         backdrop(own_bg)
@@ -1031,7 +1052,7 @@ def paint_children(c, parent, x, y, w, h, spec, bg, ink, images, tabs):
     for node in reversed(visual):
         try:
             cx, cy = pair(node.props.get("Location"), (0, 0))
-            cw, ch = limit(*size_of(c, node, load_font(*font_spec(node, spec))))
+            cw, ch = limit(*size_of(c, node, c.font(*font_spec(node, spec))))
             draw_control(c, node, x + cx, y + cy, cw, ch, spec, bg, ink, images, tabs)
         except Exception as exc:  # one odd control must not lose the whole form
             node.problem = f"{type(exc).__name__}: {exc}"
@@ -1041,18 +1062,37 @@ def paint_children(c, parent, x, y, w, h, spec, bg, ink, images, tabs):
     c.img.paste(inside, box[:2])
 
 
-def render_form(form, images, tabs):
-    base = ("Segoe UI", 9, False, False)
+SEGOE = ("Segoe UI", 9, False, False)  # default font since .NET Core 3.0
+SANS = ("Microsoft Sans Serif", 8.25, False, False)  # .NET Framework default
+# AutoScaleDimensions of a form with a default font -> (font, display scaling)
+DESIGNED_AT = {
+    (6, 13): (SANS, 1), (8, 16): (SANS, 1.25), (9, 20): (SANS, 1.5), (12, 25): (SANS, 2),
+    (7, 15): (SEGOE, 1), (8, 20): (SEGOE, 1.25), (10, 25): (SEGOE, 1.5), (13, 32): (SEGOE, 2),
+}
+
+
+def base_font(form):
+    """Font of the form and display scaling it was designed at (1 when not recognizable)."""
     dims = form.props.get("AutoScaleDimensions")
-    if isinstance(dims, New) and dims.args[:2] == [6.0, 13.0]:  # .NET Framework default
-        base = ("Microsoft Sans Serif", 8.25, False, False)
-    spec = font_spec(form, base)
+    dims = tuple(dims.args) if isinstance(dims, New) else ()
+    if len(dims) != 2 or not all(isinstance(n, (int, float)) for n in dims):
+        return font_spec(form, SEGOE), 1
+    if member(form.props.get("AutoScaleMode")) == "Dpi":
+        zoom = dims[0] / 96
+        return font_spec(form, SEGOE), zoom if zoom in (1.25, 1.5, 1.75, 2) else 1
+    default, zoom = DESIGNED_AT.get(dims, (SEGOE, 1))
+    spec = font_spec(form, default)
+    return spec, zoom if spec == default else 1  # another font changes the dimensions too
+
+
+def render_form(form, images, tabs):
+    spec, zoom = base_font(form)
     w, h = pair(form.props.get("ClientSize"), pair(form.props.get("Size"), (800, 450)))
     if limit(w, h) != (w, h):
         form.problem = f"size {w}x{h} reduced"
         w, h = limit(w, h)
     bg = color(form.props.get("BackColor"), (240, 240, 240))
-    body = Canvas(w, h, bg)
+    body = Canvas(w, h, bg, zoom)
     if f"$this.BackgroundImage" in images:
         body.picture(0, 0, w, h, images["$this.BackgroundImage"],
                      member(form.props.get("BackgroundImageLayout"), "Tile"))
@@ -1333,6 +1373,8 @@ def main():
         print("font:", getattr(next(iter(_font_cache.values())), "path", "?"))
     if not args.folders:
         input("Press Enter to close.")
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
