@@ -62,7 +62,6 @@ If `~/.local/bin` is in your `PATH`, you can then run `winforms-preview MyProjec
 - The contents of `ToolStripContainer` and the rows of `ListView` are not drawn.
 - Unusually large forms, images and tables are reduced or left out to keep memory use in check.
 - `Localizable` forms are not supported, because their properties are stored in the `.resx` file. The script prints a warning for them.
-- Table headings and the other labels in the image are in Italian.
 - Not yet tested on Windows.
 
 ## License

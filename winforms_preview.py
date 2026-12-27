@@ -897,7 +897,7 @@ def draw_control(c, node, x, y, w, h, inherited, bg, ink, images, tabs):
             arrow(x + w - 9, y + h // 2 - 5, False)
             arrow(x + w - 9, y + h // 2 + 5)
         else:
-            shown = text or ("gg/mm/aaaa" if t == "DateTimePicker" else "")
+            shown = text or ("dd/mm/yyyy" if t == "DateTimePicker" else "")
             arrow(x + w - 10, y + h // 2)
         c.text(x + 3, y, w - 22, h, shown, font, fg)
     elif t in ("ListBox", "CheckedListBox", "TreeView", "ListView"):
@@ -943,7 +943,7 @@ def draw_control(c, node, x, y, w, h, inherited, bg, ink, images, tabs):
             c.picture(x, y, w, h, image, member(p.get("SizeMode"), "Normal"))
         if custom_bg is False and not image and not background:
             c.rect(x, y, w, h, outline=(150, 150, 150))
-            missing = "[immagine]" if "Image" in p or "BackgroundImage" in p else f"({node.name})"
+            missing = "[image]" if "Image" in p or "BackgroundImage" in p else f"({node.name})"
             c.text(x, y, w, h, missing, font, (130, 130, 130), "MiddleCenter")
         elif member(p.get("BorderStyle")) not in ("", "None"):
             c.rect(x, y, w, h, outline=border)
@@ -1142,7 +1142,7 @@ def describe(v):
         return f"({', '.join(describe(a) for a in v.args)})" if v.args else v.type
     if isinstance(v, Call) and v.path:
         if v.path[-1] == "GetObject":
-            return "(risorsa)"
+            return "(resource)"
         return f"{v.path[-1]}({', '.join(describe(a) for a in v.args)})"
     return "null" if v is None else "?"
 
@@ -1177,7 +1177,7 @@ def table_rows(form, nodes):
 
 def draw_table(rows, width):
     font, bold = load_font("Segoe UI", 8), load_font("Segoe UI", 8, True)
-    heads = ["Nome", "Tipo", "Testo", "Proprietà impostate", "Eventi"]
+    heads = ["Name", "Type", "Text", "Properties set", "Events"]
     shares = [0.17, 0.14, 0.14, 0.33, 0.22]
     widths = [int(width * s) for s in shares]
     probe = ImageDraw.Draw(Image.new("L", (1, 1)))
@@ -1255,7 +1255,7 @@ def compose(form, nodes, images, title):
             if len(parts) > room:
                 form.problem = "too many tab pages, some have no preview"
                 break
-            label = f'{node.name}: scheda "{text_of(page) or page.name}"'
+            label = f'{node.name}: tab "{text_of(page) or page.name}"'
             parts.append((label, render_form(form, images, {**outer, node.name: i}).img))
     tray = [n for n in nodes.values() if not is_visual(n) and not n.type.startswith("DataGridView")]
     width = max([900] + [img.width // SCALE for _, img in parts])
@@ -1275,7 +1275,7 @@ def compose(form, nodes, images, title):
         page.paste(img, (margin, y))
         y += img.height + margin
     if tray:
-        d.text((margin, y), clean("Componenti non visibili: " + ", ".join(f"{n.name} ({n.type})" for n in tray)),
+        d.text((margin, y), clean("Non-visual components: " + ", ".join(f"{n.name} ({n.type})" for n in tray)),
                (60, 60, 60), small)
         y += label_h
     page.paste(table, (margin, y))
@@ -1300,7 +1300,7 @@ def process(designer):
     code = Path(str(designer)[:-len(".Designer.cs")] + ".cs")
     if readable(code, MAX_SOURCE) and re.search(r"class\s+\w+\s*:\s*[\w.]*UserControl\b", read_text(code)):
         form.type = "UserControl"
-    page = compose(form, nodes, images, f"{name}  -  anteprima approssimata")
+    page = compose(form, nodes, images, f"{name}  -  approximate preview")
     for node in [form, *nodes.values()]:
         for n in [node] + [c for c in node.children if c.type == "SplitterPanel"]:
             if n.problem:
@@ -1322,7 +1322,7 @@ def pick_folder():
         import tkinter
         from tkinter import filedialog
         tkinter.Tk().withdraw()
-        return filedialog.askdirectory(title="Cartella del progetto WinForms")
+        return filedialog.askdirectory(title="WinForms project folder")
     except Exception:
         return input("Project folder: ").strip().strip('"')
 
