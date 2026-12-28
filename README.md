@@ -63,6 +63,8 @@ If `~/.local/bin` is in your `PATH`, you can then run `winforms-preview MyProjec
 - Unusually large forms, images and tables are reduced or left out to keep memory use in check.
 - `Localizable` forms are not supported, because their properties are stored in the `.resx` file. The script prints a warning for them.
 
+The reasons behind the main choices are in [docs/DESIGN.md](docs/DESIGN.md).
+
 ## License
 
 [MIT](LICENSE)
