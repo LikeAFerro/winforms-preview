@@ -2,7 +2,7 @@
 
 Draws approximate previews of WinForms forms from their `*.Designer.cs` files, without building or running the project. Handy for grading or documenting student work.
 
-![Preview of the example form, with its table of controls](examples/PlantCare/0_MainForm.png)
+![Preview of the example form, with its table of controls](examples/PlantCare/1_MainForm.png)
 
 *Generated from the made-up project in [`examples/PlantCare`](examples/PlantCare).*
 
@@ -12,13 +12,13 @@ To show what a form looks like, you normally open the project in Visual Studio, 
 
 ## Output
 
-One `0_<FormName>.png` per form, saved next to its `Designer.cs` file. The `0_` prefix makes it sort first in alphabetical order. Each image contains:
+One `1_<FormName>.png` per form, saved next to its `Designer.cs` file. The `1_` prefix makes it sort near the top in alphabetical order, and leaves `0_` free for files you want before the previews. Each image contains:
 
 - a preview of the form, plus one for each additional tab page
 - a list of non-visual components, such as timers
 - a table of controls with their type, text, properties set in the designer, and event handlers
 
-`<FormName>` is the name of the file: `MainForm.Designer.cs` becomes `0_MainForm.png`. An existing file with that name is replaced.
+`<FormName>` is the name of the file: `MainForm.Designer.cs` becomes `1_MainForm.png`. An existing file with that name is replaced.
 
 ## Requirements
 
@@ -40,7 +40,7 @@ python winforms_preview.py                         # opens a folder picker
 ```
 
 - `bin`, `obj`, `packages`, `.git` and `.vs` folders are skipped.
-- With `-o`, forms with the same name get a number: `0_Form1.png`, `0_Form1_2.png`. The terminal output shows which source file each one came from.
+- With `-o`, forms with the same name get a number: `1_Form1.png`, `1_Form1_2.png`. The terminal output shows which source file each one came from.
 - The exit code is 1 if any form failed.
 - On Linux, the folder picker is the GNOME dialog if `zenity` is installed. Otherwise, and on other systems, it uses tkinter. If neither works, the script asks for the path in the terminal.
 

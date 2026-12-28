@@ -1367,9 +1367,9 @@ def main():
             name, page, warnings = result
             out_dir = Path(args.output) if args.output else designer.parent
             out_dir.mkdir(parents=True, exist_ok=True)
-            out, n = out_dir / f"0_{name}.png", 2
+            out, n = out_dir / f"1_{name}.png", 2
             while out in used:  # two projects with a Form1, written to one folder
-                out, n = out_dir / f"0_{name}_{n}.png", n + 1
+                out, n = out_dir / f"1_{name}_{n}.png", n + 1
             used.add(out)
             save_png(page, out)
             done += 1

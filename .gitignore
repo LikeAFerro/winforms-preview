@@ -11,5 +11,5 @@ obj/
 *.user
 
 # Generated previews, except those of the examples
-0_*.png
-!examples/**/0_*.png
+1_*.png
+!examples/**/1_*.png
